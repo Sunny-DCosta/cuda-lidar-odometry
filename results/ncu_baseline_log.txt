@@ -1,0 +1,15 @@
+==PROF== Connected to process 15048 (C:\Users\Tanmay\Downloads\heyna_gan\cuda\lidar_odometry\build\lidar_odometry.exe)
+==PROF== Profiling "icp_point_to_plane_kernel": 0%....50%....100% - 45 passes
+==PROF== Disconnected from process 15048
+CUDA device: NVIDIA GeForce RTX 4060 Laptop GPU (sm_89)
+ICP mode: point-to-plane
+frame 0: 124231 points, frame 1: 124087 points
+fitness: 0.5088
+inlier RMSE: 0.203812 m
+T_rel (frame1 -> frame0):
+  0.999999 -0.000693 0.001514 1.359300
+  0.000693 1.000000 -0.000192 -0.005194
+  -0.001514 0.000193 0.999999 0.012490
+  0.000000 0.000000 0.000000 1.000000
+==PROF== Report: C:\Users\Tanmay\Downloads\heyna_gan\cuda\lidar_odometry\results\ncu_baseline.ncu-rep
+DONE 
