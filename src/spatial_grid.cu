@@ -1,4 +1,5 @@
 #include "spatial_grid.h"
+#include "scratch.h"
 
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
@@ -31,6 +32,15 @@ __global__ void gather_points_kernel(const Point3f *pts_in, const Point3f *nrm_i
     if (nrm_in != NULL) nrm_out[i] = nrm_in[src];
 }
 
+/* All device buffers here are process-lifetime scratch (see scratch.h):
+ * build_grid/reorder_points_by_cell run once per frame pair, and the
+ * per-pair cudaMalloc/cudaFree churn they used to do was a measurable
+ * slice of per-pair wall time. free_grid is consequently a no-op kept
+ * only for API compatibility. */
+static Scratch s_cell_id, s_point_idx, s_cell_id_sorted, s_point_idx_sorted;
+static Scratch s_temp, s_cell_count, s_cell_start, s_tgt_sorted, s_nrm_sorted;
+static Scratch s_ro_cell_id, s_ro_point_idx, s_ro_cell_id_sorted, s_ro_point_idx_sorted, s_ro_temp;
+
 int build_grid(const Point3f *d_target, int n_target, const Point3f *d_normals,
                const float bbox_min[3], const float bbox_max[3],
                float cell_size, Grid *out) {
@@ -48,12 +58,10 @@ int build_grid(const Point3f *d_target, int n_target, const Point3f *d_normals,
     if (n_cells_ll > 200000000LL) return 2; /* sanity guard against a runaway cell size */
     int n_cells = (int)n_cells_ll;
 
-    int *d_cell_id = NULL, *d_point_idx = NULL;
-    int *d_cell_id_sorted = NULL, *d_point_idx_sorted = NULL;
-    cudaMalloc(&d_cell_id, (size_t)n_target * sizeof(int));
-    cudaMalloc(&d_point_idx, (size_t)n_target * sizeof(int));
-    cudaMalloc(&d_cell_id_sorted, (size_t)n_target * sizeof(int));
-    cudaMalloc(&d_point_idx_sorted, (size_t)n_target * sizeof(int));
+    int *d_cell_id = (int *)scratch_get(&s_cell_id, (size_t)n_target * sizeof(int));
+    int *d_point_idx = (int *)scratch_get(&s_point_idx, (size_t)n_target * sizeof(int));
+    int *d_cell_id_sorted = (int *)scratch_get(&s_cell_id_sorted, (size_t)n_target * sizeof(int));
+    int *d_point_idx_sorted = (int *)scratch_get(&s_point_idx_sorted, (size_t)n_target * sizeof(int));
 
     float3 gmin3 = make_float3(gmin[0], gmin[1], gmin[2]);
     int threads = 256;
@@ -62,57 +70,50 @@ int build_grid(const Point3f *d_target, int n_target, const Point3f *d_normals,
                                                    dim[0], dim[1], dim[2],
                                                    d_cell_id, d_point_idx);
 
-    /* Sort point indices by cell id -- this is the step that moved from
-     * NumPy/CPU (the Warp version) to cub::DeviceRadixSort on GPU. */
-    void *d_temp = NULL;
+    /* Sort point indices by cell id (cub::DeviceRadixSort, on-GPU). */
     size_t temp_bytes = 0;
+    cub::DeviceRadixSort::SortPairs(NULL, temp_bytes,
+                                     d_cell_id, d_cell_id_sorted,
+                                     d_point_idx, d_point_idx_sorted,
+                                     n_target);
+    void *d_temp = scratch_get(&s_temp, temp_bytes);
     cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes,
                                      d_cell_id, d_cell_id_sorted,
                                      d_point_idx, d_point_idx_sorted,
                                      n_target);
-    cudaMalloc(&d_temp, temp_bytes);
-    cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes,
-                                     d_cell_id, d_cell_id_sorted,
-                                     d_point_idx, d_point_idx_sorted,
-                                     n_target);
-    cudaFree(d_temp);
-    d_temp = NULL; temp_bytes = 0;
 
     /* Histogram of cell ids -> per-cell point counts. */
-    int *d_cell_count = NULL;
-    cudaMalloc(&d_cell_count, (size_t)n_cells * sizeof(int));
+    int *d_cell_count = (int *)scratch_get(&s_cell_count, (size_t)n_cells * sizeof(int));
+    temp_bytes = 0;
+    cub::DeviceHistogram::HistogramEven(NULL, temp_bytes,
+                                         d_cell_id, d_cell_count,
+                                         n_cells + 1, 0, n_cells,
+                                         n_target);
+    d_temp = scratch_get(&s_temp, temp_bytes);
     cub::DeviceHistogram::HistogramEven(d_temp, temp_bytes,
                                          d_cell_id, d_cell_count,
                                          n_cells + 1, 0, n_cells,
                                          n_target);
-    cudaMalloc(&d_temp, temp_bytes);
-    cub::DeviceHistogram::HistogramEven(d_temp, temp_bytes,
-                                         d_cell_id, d_cell_count,
-                                         n_cells + 1, 0, n_cells,
-                                         n_target);
-    cudaFree(d_temp);
-    d_temp = NULL; temp_bytes = 0;
 
-    /* Exclusive prefix sum of counts -> per-cell start offsets. */
-    int *d_cell_start = NULL;
-    cudaMalloc(&d_cell_start, (size_t)n_cells * sizeof(int));
+    /* Exclusive prefix sum of counts -> per-cell start offsets. Sized
+     * n_cells+1 with the total point count appended, so a kernel can read
+     * a cell's end as cell_start[cell+1] -- adjacent load, usually the
+     * same cache line -- instead of a separate cell_count array. */
+    int *d_cell_start = (int *)scratch_get(&s_cell_start, ((size_t)n_cells + 1) * sizeof(int));
+    temp_bytes = 0;
+    cub::DeviceScan::ExclusiveSum(NULL, temp_bytes, d_cell_count, d_cell_start, n_cells);
+    d_temp = scratch_get(&s_temp, temp_bytes);
     cub::DeviceScan::ExclusiveSum(d_temp, temp_bytes, d_cell_count, d_cell_start, n_cells);
-    cudaMalloc(&d_temp, temp_bytes);
-    cub::DeviceScan::ExclusiveSum(d_temp, temp_bytes, d_cell_count, d_cell_start, n_cells);
-    cudaFree(d_temp);
+    cudaMemcpy(d_cell_start + n_cells, &n_target, sizeof(int), cudaMemcpyHostToDevice);
 
     /* Reorder target points (and normals, if supplied) into cell order so
      * the NN kernel's per-cell scans are over contiguous memory. */
-    Point3f *d_tgt_sorted = NULL, *d_nrm_sorted = NULL;
-    cudaMalloc(&d_tgt_sorted, (size_t)n_target * sizeof(Point3f));
-    if (d_normals != NULL) cudaMalloc(&d_nrm_sorted, (size_t)n_target * sizeof(Point3f));
+    Point3f *d_tgt_sorted = (Point3f *)scratch_get(&s_tgt_sorted, (size_t)n_target * sizeof(Point3f));
+    Point3f *d_nrm_sorted = NULL;
+    if (d_normals != NULL)
+        d_nrm_sorted = (Point3f *)scratch_get(&s_nrm_sorted, (size_t)n_target * sizeof(Point3f));
     gather_points_kernel<<<blocks, threads>>>(d_target, d_normals, d_point_idx_sorted, n_target,
                                                d_tgt_sorted, d_nrm_sorted);
-
-    cudaFree(d_cell_id);
-    cudaFree(d_point_idx);
-    cudaFree(d_cell_id_sorted);
-    cudaFree(d_point_idx_sorted);
 
     out->tgt_sorted = d_tgt_sorted;
     out->nrm_sorted = d_nrm_sorted;
@@ -132,10 +133,37 @@ int build_grid(const Point3f *d_target, int n_target, const Point3f *d_normals,
     return 0;
 }
 
+int reorder_points_by_cell(const Point3f *d_pts, int n, const Grid *g, Point3f *d_out) {
+    if (n <= 0) return 1;
+
+    int *d_cell_id = (int *)scratch_get(&s_ro_cell_id, (size_t)n * sizeof(int));
+    int *d_point_idx = (int *)scratch_get(&s_ro_point_idx, (size_t)n * sizeof(int));
+    int *d_cell_id_sorted = (int *)scratch_get(&s_ro_cell_id_sorted, (size_t)n * sizeof(int));
+    int *d_point_idx_sorted = (int *)scratch_get(&s_ro_point_idx_sorted, (size_t)n * sizeof(int));
+
+    float3 gmin3 = make_float3(g->grid_min[0], g->grid_min[1], g->grid_min[2]);
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    compute_cell_ids_kernel<<<blocks, threads>>>(d_pts, n, gmin3, g->inv_cell,
+                                                   g->dim[0], g->dim[1], g->dim[2],
+                                                   d_cell_id, d_point_idx);
+
+    size_t temp_bytes = 0;
+    cub::DeviceRadixSort::SortPairs(NULL, temp_bytes,
+                                     d_cell_id, d_cell_id_sorted,
+                                     d_point_idx, d_point_idx_sorted, n);
+    void *d_temp = scratch_get(&s_ro_temp, temp_bytes);
+    cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes,
+                                     d_cell_id, d_cell_id_sorted,
+                                     d_point_idx, d_point_idx_sorted, n);
+
+    gather_points_kernel<<<blocks, threads>>>(d_pts, NULL, d_point_idx_sorted, n,
+                                               d_out, NULL);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 2;
+}
+
 void free_grid(Grid *g) {
-    if (g->tgt_sorted) cudaFree(g->tgt_sorted);
-    if (g->nrm_sorted) cudaFree(g->nrm_sorted);
-    if (g->cell_start) cudaFree(g->cell_start);
-    if (g->cell_count) cudaFree(g->cell_count);
+    /* No-op: all grid storage is process-lifetime scratch (see above).
+     * Kept so callers don't need to change. */
     g->tgt_sorted = NULL; g->nrm_sorted = NULL; g->cell_start = NULL; g->cell_count = NULL;
 }

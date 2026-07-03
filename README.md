@@ -185,12 +185,39 @@ after the warp-shuffle fix, the kernel itself is a substantial ~1ms of
 real compute per launch, so the ~30 host round-trips it replaced were
 already a small fraction of total time.
 
-**Next lever, not yet taken**: `Avg. Active Threads Per Warp` was 24.3/32
-in every profile -- warp divergence from the variable per-cell point
-count in the 27-cell neighbor search. Reordering points spatially before
-the search (finer sort granularity than the current per-cell grouping)
-is the natural next optimization, worth ~12% more per Nsight's own
-estimate, and was the honest stopping point for this pass.
+### Second optimization pass (combined kernel)
+
+A later pass stacked further profile-gated stages onto the warp-shuffle
+kernel, each kept or dropped on measured full-sequence timing (270
+pairs) plus a fitness/RMSE/ATE parity gate:
+
+| Stage | Change | Full-sequence mean | Verdict |
+|---|---|---|---|
+| (start) | warp-shuffle kernel, re-measured fresh | 51.3 ms/pair | baseline |
+| 1 | `const __restrict__`; `cell_start[c+1]` replaces the `cell_count` array; symmetric `A^T A` -- accumulate only the 21 lower-triangle entries (29 reduced values, not 44) | 50.8 ms/pair | kept |
+| 2 | FP32 products + warp sums, FP64 only at the global atomic (consumer Ada runs FP64 at 1/64 the FP32 rate) | 50.0 ms/pair | kept (smaller than theorized) |
+| 3 | **Sort the source cloud by grid cell too** -- warps process spatially-adjacent query points: same target cells (cache reuse), similar trip counts (less divergence) | 42.5 ms/pair | kept -- **the big one** |
+| 4 | Morton cell indexing | -- | skipped: a dense Morton table over this grid needs ~536MB; stage 3 already captured the locality win |
+| 5 | Block-size sweep: 128 / 256 / 512 | 42.0 / 42.5 / 44.2 | 128 kept |
+| 6 | Process-lifetime scratch buffers (`src/scratch.h`) -- removes ~13 `cudaMalloc`/`cudaFree` pairs per registration | **38.9 ms/pair (25.7 Hz)** | kept |
+
+Final kernel (ncu, `results/ncu_opt3_combined.ncu-rep`): **744 us** vs
+1.70ms original / 1.04ms after pass one; compute throughput 88.6%,
+active threads per warp 28.8/32 (up from 24.3 -- stage 3 is exactly the
+divergence fix the earlier profiles predicted, and it was worth far
+more than Nsight's own ~12% estimate). Accuracy is unchanged across the
+whole pass: ATE RMSE 32.23 / RPE median 0.131 vs 32.79 / 0.161 before
+(differences within run-to-run variance, direction favourable).
+
+End-to-end: **51.3 -> 38.9 ms/pair (-24%)**, kernel alone
+**1.70ms -> 0.74ms (-56%)** across both passes.
+
+**Remaining levers, not yet taken**: stream double-buffering (overlap
+next frame's load/upload/normals/grid with the current pair's
+iterations), shared-memory tiling of target cells (viable now that
+stage 3 gives blocks coherent neighborhoods), and device-side
+convergence exit via CUDA 12.4+ conditional graph nodes for a
+real-time (non-benchmark) mode.
 
 ## Reproducing
 

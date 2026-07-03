@@ -3,17 +3,25 @@
 #include "normals.h"
 #include "linalg.h"
 #include "util.h"
+#include "scratch.h"
 
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 
-/* Accumulator layout: ata[36] (row-major 6x6, A^T A) | atb[6] (A^T b) |
- * [42]=inlier_count | [43]=sum_sq_dist. Same normal-equation structure
- * as the Warp version's nn_grid_point_to_plane kernel (gpu_registration.py),
- * just accumulated with CUDA atomics instead of Warp's wp.atomic_add. */
-#define ACC_SIZE 44
+/* Accumulator layout exploits that A^T A is symmetric: only the 21
+ * lower-triangle entries are accumulated (tri index k*(k+1)/2 + l for
+ * k >= l), the host mirrors them back into a full 6x6 before the solve.
+ * [0:21) = A^T A lower triangle | [21:27) = A^T b | [27] = inlier count |
+ * [28] = sum of squared inlier distances. Cuts reduced values from 44
+ * to 29 (-34% shuffle + atomic work) with bit-identical results. */
+#define ACC_SIZE 29
+
+/* Swept 128/256/512 on the RTX 4060 (stage 5 of the optimization pass). */
+#ifndef ICP_BLOCK_SIZE
+#define ICP_BLOCK_SIZE 128
+#endif
 
 /* Nsight Compute (results/ncu_baseline.ncu-rep) measured this kernel at
  * 44.3% compute and 44.3% memory throughput but only 26.7% of cycles with
@@ -37,18 +45,24 @@
  * ever touches the global accumulator. That's up to a 32x cut in atomic
  * instruction count, directly targeting the diagnosed bottleneck. */
 __global__ void icp_point_to_plane_kernel(
-    const Point3f *src, int n_src,
+    const Point3f *__restrict__ src, int n_src,
     Mat3f R, float3 t,
-    const Point3f *tgt_sorted, const Point3f *nrm_sorted,
-    const int *cell_start, const int *cell_count,
+    const Point3f *__restrict__ tgt_sorted, const Point3f *__restrict__ nrm_sorted,
+    const int *__restrict__ cell_start,
     float3 grid_min, float inv_cell, int dimx, int dimy, int dimz,
     float max_d2,
-    double *acc)
+    double *__restrict__ acc)
 {
+    /* The reduction runs in FP32: consumer Ada (RTX 4060, sm_89) executes
+     * FP64 at 1/64th the FP32 rate, and the original all-double reduction
+     * put 21 fp64 multiplies plus ~145 fp64 shuffle-adds on every lane's
+     * critical path. Inputs are float32 anyway; a warp-level partial sum
+     * of <=32 well-scaled values loses no meaningful precision, and the
+     * global accumulation (where magnitudes actually grow) stays fp64. */
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool valid = false;
-    double a[6] = {0, 0, 0, 0, 0, 0};
-    double b = 0.0;
+    float a[6] = {0, 0, 0, 0, 0, 0};
+    float b = 0.0f;
     float best_d = 0.0f;
 
     if (i < n_src) {
@@ -75,7 +89,7 @@ __global__ void icp_point_to_plane_kernel(
                     if (z < 0 || z >= dimz) continue;
                     int cell = (x * dimy + y) * dimz + z;
                     int start = cell_start[cell];
-                    int end = start + cell_count[cell];
+                    int end = cell_start[cell + 1];
                     for (int j = start; j < end; j++) {
                         Point3f q = tgt_sorted[j];
                         float dxp = p.x - q.x, dyp = p.y - q.y, dzp = p.z - q.z;
@@ -94,7 +108,7 @@ __global__ void icp_point_to_plane_kernel(
                 float ccy = p.z * n.x - p.x * n.z;
                 float ccz = p.x * n.y - p.y * n.x;
                 a[0] = ccx; a[1] = ccy; a[2] = ccz; a[3] = n.x; a[4] = n.y; a[5] = n.z;
-                b = -((double)(p.x - q.x) * n.x + (double)(p.y - q.y) * n.y + (double)(p.z - q.z) * n.z);
+                b = -((p.x - q.x) * n.x + (p.y - q.y) * n.y + (p.z - q.z) * n.z);
                 valid = true;
             }
         }
@@ -109,25 +123,25 @@ __global__ void icp_point_to_plane_kernel(
     int lane = threadIdx.x & 31;
 
     for (int k = 0; k < 6; k++) {
-        for (int l = 0; l < 6; l++) {
-            double v = valid ? a[k] * a[l] : 0.0;
+        for (int l = 0; l <= k; l++) { /* lower triangle only -- A^T A is symmetric */
+            float v = valid ? a[k] * a[l] : 0.0f;
             for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
-            if (lane == 0) atomicAdd(&acc[k * 6 + l], v);
+            if (lane == 0) atomicAdd(&acc[k * (k + 1) / 2 + l], (double)v);
         }
-        double vb = valid ? a[k] * b : 0.0;
+        float vb = valid ? a[k] * b : 0.0f;
         for (int off = 16; off > 0; off >>= 1) vb += __shfl_down_sync(mask, vb, off);
-        if (lane == 0) atomicAdd(&acc[36 + k], vb);
+        if (lane == 0) atomicAdd(&acc[21 + k], (double)vb);
     }
     {
-        double vc = valid ? 1.0 : 0.0;
-        double vd = valid ? (double)best_d : 0.0;
+        float vc = valid ? 1.0f : 0.0f;
+        float vd = valid ? best_d : 0.0f;
         for (int off = 16; off > 0; off >>= 1) {
             vc += __shfl_down_sync(mask, vc, off);
             vd += __shfl_down_sync(mask, vd, off);
         }
         if (lane == 0) {
-            atomicAdd(&acc[42], vc);
-            atomicAdd(&acc[43], vd);
+            atomicAdd(&acc[27], (double)vc);
+            atomicAdd(&acc[28], (double)vd);
         }
     }
 }
@@ -143,15 +157,31 @@ static void run_kernel_pass(const Point3f *d_src, int n_src, const Pose *T,
     float3 gmin = make_float3(grid->grid_min[0], grid->grid_min[1], grid->grid_min[2]);
 
     cudaMemset(d_acc, 0, ACC_SIZE * sizeof(double));
-    int threads = 256;
+    int threads = ICP_BLOCK_SIZE;
     int blocks = (n_src + threads - 1) / threads;
     icp_point_to_plane_kernel<<<blocks, threads>>>(
         d_src, n_src, R, t,
-        grid->tgt_sorted, grid->nrm_sorted, grid->cell_start, grid->cell_count,
+        grid->tgt_sorted, grid->nrm_sorted, grid->cell_start,
         gmin, grid->inv_cell, grid->dim[0], grid->dim[1], grid->dim[2],
         max_d2, d_acc);
     cudaMemcpy(h_acc, d_acc, ACC_SIZE * sizeof(double), cudaMemcpyDeviceToHost);
 }
+
+/* Mirrors the 21 accumulated lower-triangle entries into a full,
+ * symmetric row-major 6x6 for the Cholesky solve. */
+static void expand_tri_to_full(const double tri[21], double ata[36]) {
+    for (int k = 0; k < 6; k++)
+        for (int l = 0; l <= k; l++) {
+            double v = tri[k * (k + 1) / 2 + l];
+            ata[k * 6 + l] = v;
+            ata[l * 6 + k] = v;
+        }
+}
+
+/* All device buffers are process-lifetime scratch (see scratch.h) --
+ * this function runs once per frame pair, and the per-pair
+ * cudaMalloc/cudaFree churn was a measurable slice of wall time. */
+static Scratch s_source, s_source_sorted, s_target, s_target_normals, s_acc;
 
 int run_icp_point_to_plane(const Point3f *h_source, int n_source,
                             const Point3f *h_target, int n_target,
@@ -159,42 +189,46 @@ int run_icp_point_to_plane(const Point3f *h_source, int n_source,
                             const Pose *init, ICPResult *out) {
     if (n_source <= 0 || n_target <= 0) return 1;
 
-    Point3f *d_source = NULL, *d_target = NULL, *d_target_normals = NULL;
-    cudaMalloc(&d_source, (size_t)n_source * sizeof(Point3f));
-    cudaMalloc(&d_target, (size_t)n_target * sizeof(Point3f));
-    cudaMalloc(&d_target_normals, (size_t)n_target * sizeof(Point3f));
+    Point3f *d_source = (Point3f *)scratch_get(&s_source, (size_t)n_source * sizeof(Point3f));
+    Point3f *d_target = (Point3f *)scratch_get(&s_target, (size_t)n_target * sizeof(Point3f));
+    Point3f *d_target_normals = (Point3f *)scratch_get(&s_target_normals, (size_t)n_target * sizeof(Point3f));
+    if (!d_source || !d_target || !d_target_normals) return 2;
     cudaMemcpy(d_source, h_source, (size_t)n_source * sizeof(Point3f), cudaMemcpyHostToDevice);
     cudaMemcpy(d_target, h_target, (size_t)n_target * sizeof(Point3f), cudaMemcpyHostToDevice);
 
-    if (estimate_normals_range_image(d_target, n_target, d_target_normals) != 0) {
-        cudaFree(d_source); cudaFree(d_target); cudaFree(d_target_normals);
-        return 2;
-    }
+    if (estimate_normals_range_image(d_target, n_target, d_target_normals) != 0) return 2;
 
     float bbox_min[3], bbox_max[3];
     host_compute_bbox(h_target, n_target, bbox_min, bbox_max);
 
     Grid grid;
     memset(&grid, 0, sizeof(grid));
-    if (build_grid(d_target, n_target, d_target_normals, bbox_min, bbox_max, max_corr_dist, &grid) != 0) {
-        cudaFree(d_source); cudaFree(d_target); cudaFree(d_target_normals);
+    if (build_grid(d_target, n_target, d_target_normals, bbox_min, bbox_max, max_corr_dist, &grid) != 0)
         return 3;
-    }
 
-    double *d_acc = NULL;
-    cudaMalloc(&d_acc, ACC_SIZE * sizeof(double));
+    /* Spatially sort the source cloud too (by its cell in the target's
+     * grid) so warps process neighboring query points together -- the
+     * divergence fix the ncu profiles pointed at (24.3/32 active threads
+     * per warp from variable per-cell trip counts). */
+    Point3f *d_source_sorted = (Point3f *)scratch_get(&s_source_sorted, (size_t)n_source * sizeof(Point3f));
+    if (!d_source_sorted || reorder_points_by_cell(d_source, n_source, &grid, d_source_sorted) != 0)
+        return 4;
+
+    double *d_acc = (double *)scratch_get(&s_acc, ACC_SIZE * sizeof(double));
+    if (!d_acc) return 2;
     double h_acc[ACC_SIZE];
 
     Pose T = init ? *init : pose_identity();
     float max_d2 = max_corr_dist * max_corr_dist;
 
     for (int iter = 0; iter < max_iterations; iter++) {
-        run_kernel_pass(d_source, n_source, &T, &grid, max_d2, d_acc, h_acc);
-        double n_inlier = h_acc[42];
+        run_kernel_pass(d_source_sorted, n_source, &T, &grid, max_d2, d_acc, h_acc);
+        double n_inlier = h_acc[27];
         if (n_inlier < 6.0) break;
 
-        double x[6];
-        if (cholesky_solve_6x6(h_acc, h_acc + 36, x) != 0) break;
+        double ata[36], x[6];
+        expand_tri_to_full(h_acc, ata);
+        if (cholesky_solve_6x6(ata, h_acc + 21, x) != 0) break;
 
         double R_delta[9];
         rotvec_to_matrix(x, R_delta);
@@ -203,11 +237,11 @@ int run_icp_point_to_plane(const Point3f *h_source, int n_source,
         T = pose_multiply(&T_delta, &T);
     }
 
-    run_kernel_pass(d_source, n_source, &T, &grid, max_d2, d_acc, h_acc);
-    double n_inlier = h_acc[42];
+    run_kernel_pass(d_source_sorted, n_source, &T, &grid, max_d2, d_acc, h_acc);
+    double n_inlier = h_acc[27];
     out->transform = T;
     out->fitness = n_inlier / (double)n_source;
-    out->rmse = (n_inlier > 0.0) ? sqrt(h_acc[43] / n_inlier) : 0.0;
+    out->rmse = (n_inlier > 0.0) ? sqrt(h_acc[28] / n_inlier) : 0.0;
 
     cudaError_t err = cudaGetLastError();
     int rc = 0;
@@ -216,10 +250,5 @@ int run_icp_point_to_plane(const Point3f *h_source, int n_source,
         rc = 4;
     }
 
-    free_grid(&grid);
-    cudaFree(d_source);
-    cudaFree(d_target);
-    cudaFree(d_target_normals);
-    cudaFree(d_acc);
-    return rc;
+    return rc; /* all buffers are persistent scratch; nothing to free */
 }

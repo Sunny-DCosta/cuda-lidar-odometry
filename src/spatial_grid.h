@@ -33,6 +33,15 @@ int build_grid(const Point3f *d_target, int n_target, const Point3f *d_normals,
 
 void free_grid(Grid *g);
 
+/* Reorders d_pts (device, n points) by their cell id in grid g, writing
+ * to d_out (device, caller-allocated). Used on the SOURCE cloud so that
+ * adjacent threads (a warp) process spatially-adjacent query points:
+ * their 27-cell searches then walk the same target cells (cache reuse)
+ * with similar per-cell point counts (less warp divergence). Sums in the
+ * ICP reduction are order-independent, so this changes nothing about the
+ * result. Returns 0 on success. */
+int reorder_points_by_cell(const Point3f *d_pts, int n, const Grid *g, Point3f *d_out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,4 +1,5 @@
 #include "normals.h"
+#include "scratch.h"
 
 #include <cuda_runtime.h>
 #include <math.h>
@@ -68,9 +69,10 @@ __global__ void estimate_normals_kernel(const Point3f *pts, const int *range_ima
 int estimate_normals_range_image(const Point3f *d_points, int n, Point3f *d_out_normals) {
     if (n <= 0) return 1;
 
-    int *d_range_image = NULL;
+    static Scratch s_range_image; /* process-lifetime, fixed size */
     size_t ri_bytes = (size_t)RI_ROWS * RI_COLS * sizeof(int);
-    cudaMalloc(&d_range_image, ri_bytes);
+    int *d_range_image = (int *)scratch_get(&s_range_image, ri_bytes);
+    if (!d_range_image) return 2;
     cudaMemset(d_range_image, 0xFF, ri_bytes); /* all-1-bits == -1 == "empty" */
     cudaMemset(d_out_normals, 0, (size_t)n * sizeof(Point3f));
 
@@ -82,6 +84,5 @@ int estimate_normals_range_image(const Point3f *d_points, int n, Point3f *d_out_
     dim3 grid2((RI_COLS + block2.x - 1) / block2.x, (RI_ROWS + block2.y - 1) / block2.y);
     estimate_normals_kernel<<<grid2, block2>>>(d_points, d_range_image, d_out_normals);
 
-    cudaFree(d_range_image);
     return (cudaGetLastError() == cudaSuccess) ? 0 : 2;
 }
